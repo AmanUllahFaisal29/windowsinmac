@@ -2,11 +2,21 @@ import AppKit
 import ApplicationServices
 
 /// Makes every new standard window fill the screen (like Windows), using the Accessibility API.
+/// Logging happens off the main thread with one open file handle; the file is trimmed past 1 MB.
+private let logQueue = DispatchQueue(label: "local.winmac.log", qos: .utility)
+private let logPath = NSHomeDirectory() + "/Library/Logs/WinMac.log"
+private var logHandle: FileHandle?
 func dlog(_ m: String) {
-    let path = NSHomeDirectory() + "/Library/Logs/WinMac.log"
     let line = "\(Date()) \(m)\n"
-    if let h = FileHandle(forWritingAtPath: path) { h.seekToEndOfFile(); h.write(line.data(using: .utf8)!); try? h.close() }
-    else { try? line.write(toFile: path, atomically: true, encoding: .utf8) }
+    logQueue.async {
+        if logHandle == nil {
+            if !FileManager.default.fileExists(atPath: logPath) { FileManager.default.createFile(atPath: logPath, contents: nil) }
+            logHandle = FileHandle(forWritingAtPath: logPath)
+        }
+        guard let h = logHandle else { return }
+        if h.seekToEndOfFile() > 1_000_000 { h.truncateFile(atOffset: 0) }
+        h.write(Data(line.utf8))
+    }
 }
 
 final class AutoMaximizer {
@@ -21,6 +31,8 @@ final class AutoMaximizer {
     func start() {
         let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
         dlog("trusted=\(AXIsProcessTrustedWithOptions(opts))")
+        // A busy or hung app must not freeze WinMac: cap every AX call at 0.5 s (default is 6 s).
+        AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.5)
 
         watchAll()
         let nc = NSWorkspace.shared.notificationCenter
@@ -137,12 +149,14 @@ final class AutoMaximizer {
 
     private struct SpaceInfo { let display: String; let current: Int; let ids: [Int]; let isDesktop: [Bool] }
 
+    private static let mainConnection: Int32? =
+        dlsym(skyLight, "SLSMainConnectionID").map { unsafeBitCast($0, to: (@convention(c) () -> Int32).self)() }
+    private static let copySpaces: (@convention(c) (Int32) -> Unmanaged<CFArray>)? =
+        dlsym(skyLight, "SLSCopyManagedDisplaySpaces").map { unsafeBitCast($0, to: (@convention(c) (Int32) -> Unmanaged<CFArray>).self) }
+
     private func spaceInfo() -> SpaceInfo? {
-        typealias ConnFn = @convention(c) () -> Int32
-        typealias SpacesFn = @convention(c) (Int32) -> Unmanaged<CFArray>
-        guard let h = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY),
-              let c = dlsym(h, "SLSMainConnectionID"), let f = dlsym(h, "SLSCopyManagedDisplaySpaces"),
-              let displays = unsafeBitCast(f, to: SpacesFn.self)(unsafeBitCast(c, to: ConnFn.self)()).takeRetainedValue() as? [[String: Any]],
+        guard let cid = Self.mainConnection, let copy = Self.copySpaces,
+              let displays = copy(cid).takeRetainedValue() as? [[String: Any]],
               let d = displays.first,
               let uuid = d["Display Identifier"] as? String,
               let cur = (d["Current Space"] as? [String: Any])?["ManagedSpaceID"] as? Int,
@@ -153,8 +167,8 @@ final class AutoMaximizer {
     }
 
     /// How many Spaces left (negative) or right (positive) the nearest regular desktop is from the current Space.
-    private func stepsToNearestDesktop() -> Int? {
-        guard let info = spaceInfo(), let i = info.ids.firstIndex(of: info.current) else { return nil }
+    private func stepsToNearestDesktop(_ info: SpaceInfo?) -> Int? {
+        guard let info, let i = info.ids.firstIndex(of: info.current) else { return nil }
         var best: Int?
         for j in info.ids.indices where info.isDesktop[j] {
             if best == nil || abs(j - i) < abs(best! - i) { best = j }
@@ -189,11 +203,11 @@ final class AutoMaximizer {
     }
 
     /// Slide to the nearest desktop with the native Space animation.
-    private func slideToDesktop() {
-        guard let steps = stepsToNearestDesktop(), steps != 0 else { return }
+    private func slideToDesktop(_ info: SpaceInfo) {
+        guard let steps = stepsToNearestDesktop(info), steps != 0 else { return }
         // Jump straight there with the "Switch to Desktop N" shortcut, so the other
         // full-screen apps in between don't flash past.
-        if let info = spaceInfo(), let i = info.ids.firstIndex(of: info.current) {
+        if let i = info.ids.firstIndex(of: info.current) {
             let target = i + steps
             let n = info.isDesktop[0...target].filter { $0 }.count
             if let hk = desktopHotKey(n) {
@@ -250,9 +264,9 @@ final class AutoMaximizer {
     }
 
     private func minimize(pid: pid_t, window: AXUIElement) {
-        if slideAway, bool(window, "AXFullScreen"), stepsToNearestDesktop() != nil {
-            // One native slide to the neighbouring desktop; the app stays full screen and returns from its Dock icon.
-            slideToDesktop()
+        if slideAway, bool(window, "AXFullScreen"), let info = spaceInfo(), stepsToNearestDesktop(info) != nil {
+            // One native slide to the desktop; the app stays full screen and returns from its Dock icon.
+            slideToDesktop(info)
             return
         }
         suppressUntil[pid] = Date().addingTimeInterval(6)
@@ -320,10 +334,14 @@ final class AutoMaximizer {
     private func maximizeFrontWindows(of app: NSRunningApplication) {
         guard enabled, AXIsProcessTrusted(), app.processIdentifier != ownPID, app.activationPolicy == .regular else { return }
         let appElement = AXUIElementCreateApplication(app.processIdentifier)
+        var done: [AXUIElement] = []    // focused and main window are usually the same one
         for attr in [kAXFocusedWindowAttribute, kAXMainWindowAttribute] {
             var value: CFTypeRef?
             if AXUIElementCopyAttributeValue(appElement, attr as CFString, &value) == .success, let value {
-                maximize(value as! AXUIElement)
+                let w = value as! AXUIElement
+                guard !done.contains(where: { CFEqual($0, w) }) else { continue }
+                done.append(w)
+                maximize(w)
             }
         }
     }
@@ -353,7 +371,6 @@ final class AutoMaximizer {
         var wpid: pid_t = 0
         AXUIElementGetPid(window, &wpid)
         if let until = suppressUntil[wpid], until > Date() { return }
-        dlog("maximize? subrole=\(string(window, kAXSubroleAttribute) ?? "nil") enabled=\(enabled)")
         guard enabled else { return }
         guard string(window, kAXSubroleAttribute) == kAXStandardWindowSubrole as String else { return }  // skip dialogs, sheets, popovers
         guard !bool(window, kAXMinimizedAttribute), !bool(window, "AXFullScreen") else { return }
@@ -362,10 +379,7 @@ final class AutoMaximizer {
         var fsSettable: DarwinBoolean = false
         if AXUIElementIsAttributeSettable(window, "AXFullScreen" as CFString, &fsSettable) == .success, fsSettable.boolValue {
             let r = AXUIElementSetAttributeValue(window, "AXFullScreen" as CFString, kCFBooleanTrue)
-            dlog("fullscreen set -> \(r.rawValue)")
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [self] in
-                dlog("fullscreen now = \(bool(window, "AXFullScreen"))")
-            }
+            if r != .success { dlog("fullscreen set failed -> \(r.rawValue)") }
             return
         }
 
