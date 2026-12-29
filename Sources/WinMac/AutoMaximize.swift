@@ -34,6 +34,14 @@ final class AutoMaximizer {
         // A busy or hung app must not freeze WinMac: cap every AX call at 0.5 s (default is 6 s).
         AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.5)
 
+        // Just after the Mac starts, macOS reopens Finder's last window: close it so you land on the desktop.
+        if ProcessInfo.processInfo.systemUptime < 300 {
+            startupUntil = Date().addingTimeInterval(30)
+            for delay in [0.5, 2, 5, 10] {
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in self?.closeStartupFinderWindows() }
+            }
+        }
+
         watchAll()
         let nc = NSWorkspace.shared.notificationCenter
         nc.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { [weak self] n in
@@ -53,6 +61,32 @@ final class AutoMaximizer {
         }
         // Picks up apps once Accessibility permission is granted.
         Timer.scheduledTimer(withTimeInterval: 4, repeats: true) { [weak self] _ in self?.watchAll() }
+    }
+
+    private var startupUntil = Date.distantPast
+    private var inStartup: Bool { Date() < startupUntil }
+
+    private func isFinder(_ pid: pid_t) -> Bool {
+        NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == "com.apple.finder"
+    }
+
+    private func closeWindow(_ window: AXUIElement) {
+        var btn: CFTypeRef?
+        if AXUIElementCopyAttributeValue(window, kAXCloseButtonAttribute as CFString, &btn) == .success, let btn {
+            AXUIElementPerformAction(btn as! AXUIElement, kAXPressAction as CFString)
+        }
+    }
+
+    private func closeStartupFinderWindows() {
+        guard inStartup, AXIsProcessTrusted(),
+              let finder = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first else { return }
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(AXUIElementCreateApplication(finder.processIdentifier),
+                                            kAXWindowsAttribute as CFString, &value) == .success,
+              let windows = value as? [AXUIElement] else { return }
+        let standard = windows.filter { string($0, kAXSubroleAttribute) == kAXStandardWindowSubrole as String }
+        if !standard.isEmpty { dlog("startup: closing \(standard.count) Finder window(s)") }
+        standard.forEach(closeWindow)
     }
 
     private func watchAll() {
@@ -373,6 +407,11 @@ final class AutoMaximizer {
         if let until = suppressUntil[wpid], until > Date() { return }
         guard enabled else { return }
         guard string(window, kAXSubroleAttribute) == kAXStandardWindowSubrole as String else { return }  // skip dialogs, sheets, popovers
+        if inStartup, isFinder(wpid) {     // a Finder window restored at login: close it, stay on the desktop
+            dlog("startup: closing restored Finder window")
+            closeWindow(window)
+            return
+        }
         guard !bool(window, kAXMinimizedAttribute), !bool(window, "AXFullScreen") else { return }
 
         // Preferred: real macOS full screen, same as clicking the green button.

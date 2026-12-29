@@ -3,15 +3,17 @@ import AppKit
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem?
     private let maximizer = AutoMaximizer()
-    private lazy var minimizeButton = MinimizeButton(maximizer: maximizer)
-    private lazy var dockClick = DockClickMinimize(maximizer: maximizer)
+    private let clipboardNotch = ClipboardNotch()
+    private let batteryHealth = BatteryHealth()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         maximizer.start()
-        minimizeButton.start()
-        dockClick.start()
+        clipboardNotch.start()
+        batteryHealth.start()
         buildStatusItem()
     }
+
+    func applicationWillTerminate(_ notification: Notification) { clipboardNotch.flush() }
 
     private func buildStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -23,12 +25,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let quitToggle = menu.addItem(withTitle: "Quit app when last window closes", action: #selector(toggleQuit(_:)), keyEquivalent: "")
         quitToggle.target = self
         quitToggle.state = .on
-        let slideToggle = menu.addItem(withTitle: "Full screen minimize: slide to desktop", action: #selector(toggleSlide(_:)), keyEquivalent: "")
-        slideToggle.target = self
-        slideToggle.state = .on
-        let dockToggle = menu.addItem(withTitle: "Dock icon click minimizes active app", action: #selector(toggleDock(_:)), keyEquivalent: "")
-        dockToggle.target = self
-        dockToggle.state = .on
+        let clipToggle = menu.addItem(withTitle: "Clipboard history tab on the right edge", action: #selector(toggleClipboard(_:)), keyEquivalent: "")
+        clipToggle.target = self
+        clipToggle.state = .on
+        let batteryToggle = menu.addItem(withTitle: "Battery health in the menu bar", action: #selector(toggleBattery(_:)), keyEquivalent: "")
+        batteryToggle.target = self
+        batteryToggle.state = batteryHealth.enabled ? .on : .off
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit WinMac", action: #selector(quit), keyEquivalent: "q").target = self
         item.menu = menu
@@ -43,13 +45,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         maximizer.quitOnLastClose.toggle()
         sender.state = maximizer.quitOnLastClose ? .on : .off
     }
-    @objc private func toggleDock(_ sender: NSMenuItem) {
-        dockClick.enabled.toggle()
-        sender.state = dockClick.enabled ? .on : .off
+    @objc private func toggleClipboard(_ sender: NSMenuItem) {
+        clipboardNotch.enabled.toggle()
+        sender.state = clipboardNotch.enabled ? .on : .off
     }
-    @objc private func toggleSlide(_ sender: NSMenuItem) {
-        maximizer.slideAway.toggle()
-        sender.state = maximizer.slideAway ? .on : .off
+    @objc private func toggleBattery(_ sender: NSMenuItem) {
+        batteryHealth.enabled.toggle()
+        sender.state = batteryHealth.enabled ? .on : .off
     }
     @objc private func quit() { NSApp.terminate(nil) }
 }
